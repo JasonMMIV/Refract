@@ -30,6 +30,79 @@ public final class Runtime {
     public static native String hostPath(String guestPath);
     public static native String guestPath(String hostPath);
 
+    /**
+     * hostPath() for paths handed to java.io. The VFS generates /proc files for guest syscalls, but
+     * java.io only sees host files: those guest paths stay unmapped, so File.exists() looks on the
+     * host and readers such as Unreal's memory reporter (GameActivity) find nothing. Materialize
+     * the /proc entries Java code reads in a host temp folder and return their host paths.
+     */
+    public static String hostPathForIo(String guestPath) {
+        if (guestPath != null) {
+            // java.io.File.separator is '\\' on the Windows host, so app code joining guest paths
+            // with it produces mixed paths ("/storage/emulated/0\\Android\\obb\\...") that the VFS,
+            // which splits only on '/', cannot mount-match.
+            if ((guestPath.startsWith("/") || (guestPath.startsWith("\\") && !guestPath.startsWith("\\\\")))
+                    && guestPath.indexOf('\\') >= 0)
+                guestPath = guestPath.replace('\\', '/');
+            if (guestPath.startsWith("/proc/")) {
+                String host = procHostFile(guestPath);
+                if (host != null) return host;
+            }
+        }
+        return hostPath(guestPath);
+    }
+
+    private static synchronized String procHostFile(String guest) {
+        String rel = null;
+        if (guest.startsWith("/proc/self/")) rel = guest.substring(11);
+        else if (guest.startsWith("/proc/thread-self/")) rel = guest.substring(18);
+        else if (guest.equals("/proc/version")) rel = "version";
+        else if (guest.equals("/proc/cpuinfo")) rel = "cpuinfo";
+        else {
+            int slash = guest.indexOf('/', 6);
+            if (slash > 0) {
+                boolean digits = slash > 6;
+                for (int i = 6; i < slash && digits; i++) digits = Character.isDigit(guest.charAt(i));
+                if (digits) rel = guest.substring(slash + 1);
+            }
+        }
+        String name, content;
+        if ("status".equals(rel)) {
+            name = "status";
+            content = "Name:\tapp_process64\nState:\tR (running)\nTgid:\t1000\nPid:\t1000\nPPid:\t1\n"
+                    + "VmPeak: 4000000 kB\nVmSize: 4000000 kB\nVmHWM: 500000 kB\nVmRSS: 500000 kB\n"
+                    + "VmData: 1000000 kB\nVmSwap: 0 kB\nThreads:\t16\n";
+        } else if ("smaps_rollup".equals(rel)) {
+            name = "smaps_rollup";
+            content = "Pss: 500000 kB\nSwapPss: 0 kB\n";
+        } else if ("cpuinfo".equals(rel)) {
+            name = "cpuinfo";
+            content = "processor\t: 0\nBogoMIPS\t: 38.40\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 asimddp\n"
+                    + "CPU implementer\t: 0x51\nCPU architecture: 8\nCPU variant\t: 0x7\nCPU part\t: 0x803\n"
+                    + "CPU revision\t: 12\n\nHardware\t: Qualcomm Technologies, Inc KONA\n";
+        } else if ("version".equals(rel)) {
+            name = "version";
+            content = "Linux version 4.19.191-refract (refract@native) #1 SMP PREEMPT\n";
+        } else {
+            return null;
+        }
+        java.io.File dir = new java.io.File(System.getProperty("java.io.tmpdir", "."), "refract-proc");
+        java.io.File file = new java.io.File(dir, name);
+        try {
+            dir.mkdirs();
+            java.nio.file.Path tmp = java.nio.file.Files.createTempFile(dir.toPath(), name, ".tmp");
+            try {
+                java.nio.file.Files.write(tmp, content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                java.nio.file.Files.move(tmp, file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                java.nio.file.Files.deleteIfExists(tmp);
+            }
+            return file.getPath();
+        } catch (Throwable t) {
+            return file.isFile() ? file.getPath() : null;
+        }
+    }
+
     private static final Set<String> loaded = new HashSet<>();
 
     public static void loadLibrary(String name) {

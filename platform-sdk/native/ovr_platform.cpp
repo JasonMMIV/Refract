@@ -244,6 +244,27 @@ OVR_EXPORT int ovr_PlatformInitialize_GetResult(const void* m) { return m ? msg(
 OVR_EXPORT const char* ovr_UserProof_GetNonce(const void* m) { return m ? msg(m)->text.c_str() : ""; }
 OVR_EXPORT uint64_t ovr_OrgScopedID_GetID(const void*) { return g_self.id; }
 OVR_EXPORT int ovr_UserAccountAgeCategory_GetAgeCategory(const void*) { return kAgeCategoryAdult; }
+// ovrID is a decimal uint64. Games send the text form of the org-scoped id to their own backend;
+// leaving the caller's buffer unwritten produces garbage org ids that fail server trust checks.
+// The SDK ABI (as used by Unreal's OVRPlatform wrapper) is (buffer, size, id) and returns bool.
+OVR_EXPORT bool ovrID_ToString(char* outString, size_t outStringSize, uint64_t id) {
+    if (!outString || outStringSize == 0) return false;
+    const std::string text = std::to_string(id);
+    const size_t count = std::min(text.size(), outStringSize - 1);
+    std::memcpy(outString, text.data(), count);
+    outString[count] = '\0';
+    return true;
+}
+OVR_EXPORT bool ovrID_FromString(uint64_t* out, const char* text) {
+    if (!out) return false;
+    *out = 0;
+    if (!text || !*text) return false;
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(text, &end, 10);
+    if (!end || end == text) return false;
+    *out = static_cast<uint64_t>(value);
+    return true;
+}
 
 // The logged-in user.
 OVR_EXPORT uint64_t ovr_GetLoggedInUserID() { return g_self.id; }
@@ -478,6 +499,7 @@ const std::unordered_map<std::string, void*>& implemented() {
         FN(ovr_Message_GetLeaderboardUpdateStatus),
         FN(ovr_Error_GetCode), FN(ovr_Error_GetHttpCode), FN(ovr_Error_GetMessage), FN(ovr_Error_GetDisplayableMessage),
         FN(ovr_PlatformInitialize_GetResult), FN(ovr_UserProof_GetNonce), FN(ovr_OrgScopedID_GetID),
+        FN(ovrID_ToString), FN(ovrID_FromString),
         FN(ovr_UserAccountAgeCategory_GetAgeCategory),
         FN(ovr_GetLoggedInUserID), FN(ovr_GetLoggedInUserLocale), FN(ovr_User_GetLoggedInUser), FN(ovr_User_Get),
         FN(ovr_User_GetAccessToken), FN(ovr_User_GetUserProof), FN(ovr_User_GetOrgScopedID),

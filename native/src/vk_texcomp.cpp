@@ -634,6 +634,80 @@ VkResult VKAPI_CALL E_vkCreateImage(VkDevice device, const VkImageCreateInfo* ci
     return r;
 }
 
+// QueryImageMemory builds the substituted VkImageCreateInfo for maintenance4
+// queries (vkGetDeviceImageMemoryRequirements / sparse): those take an image
+// create info instead of a VkImage, so E_vkCreateImage's ASTC/ETC2 substitution
+// has not run yet. Without it the host driver sees a format it does not support
+// (NVIDIA divides by zero in vkGetDeviceImageMemoryRequirementsKHR for ASTC).
+struct EmulatedImageQuery {
+    VkImageCreateInfo createInfo{};
+    VkDeviceImageMemoryRequirements info{};
+    VkImageFormatListCreateInfo* formatList = nullptr;
+    const VkFormat* savedFormats = nullptr;
+    std::vector<VkFormat> formats;
+    bool emulated = false;
+
+    EmulatedImageQuery(VkDevice device, const VkDeviceImageMemoryRequirements* source) {
+        if (!source || !source->pCreateInfo) return;
+        VkPhysicalDevice pd = DevicePd(device);
+        if (!pd || !Emulated(pd, source->pCreateInfo->format)) return;
+        emulated = true;
+        createInfo = *source->pCreateInfo;
+        createInfo.format = Substitute(createInfo.format);
+        createInfo.flags &= ~VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+        info = *source;
+        info.pCreateInfo = &createInfo;
+        for (auto* n = static_cast<const VkBaseInStructure*>(createInfo.pNext); n; n = n->pNext)
+            if (n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
+                formatList = reinterpret_cast<VkImageFormatListCreateInfo*>(const_cast<VkBaseInStructure*>(n));
+        if (formatList && formatList->viewFormatCount) {
+            formats.assign(formatList->pViewFormats, formatList->pViewFormats + formatList->viewFormatCount);
+            for (auto& f : formats) f = Substitute(f);
+            savedFormats = formatList->pViewFormats;
+            formatList->pViewFormats = formats.data();
+        }
+    }
+    ~EmulatedImageQuery() {
+        if (formatList && savedFormats)
+            formatList->pViewFormats = savedFormats;
+    }
+    EmulatedImageQuery(const EmulatedImageQuery&) = delete;
+    EmulatedImageQuery& operator=(const EmulatedImageQuery&) = delete;
+    const VkDeviceImageMemoryRequirements* get(const VkDeviceImageMemoryRequirements* source) const {
+        return emulated ? &info : source;
+    }
+};
+
+void VKAPI_CALL E_vkGetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements* info,
+                                                      VkMemoryRequirements2* out) {
+    auto query = Fn<PFN_vkGetDeviceImageMemoryRequirements>("vkGetDeviceImageMemoryRequirements");
+    if (!query) return;
+    EmulatedImageQuery q(device, info);
+    query(device, q.get(info), out);
+}
+void VKAPI_CALL E_vkGetDeviceImageMemoryRequirementsKHR(VkDevice device, const VkDeviceImageMemoryRequirements* info,
+                                                         VkMemoryRequirements2* out) {
+    auto query = Fn<PFN_vkGetDeviceImageMemoryRequirementsKHR>("vkGetDeviceImageMemoryRequirementsKHR");
+    if (!query) return;
+    EmulatedImageQuery q(device, info);
+    query(device, q.get(info), out);
+}
+void VKAPI_CALL E_vkGetDeviceImageSparseMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements* info,
+                                                            uint32_t* count, VkSparseImageMemoryRequirements2* out) {
+    auto query = Fn<PFN_vkGetDeviceImageSparseMemoryRequirements>("vkGetDeviceImageSparseMemoryRequirements");
+    if (!query) return;
+    EmulatedImageQuery q(device, info);
+    query(device, q.get(info), count, out);
+}
+void VKAPI_CALL E_vkGetDeviceImageSparseMemoryRequirementsKHR(VkDevice device,
+                                                               const VkDeviceImageMemoryRequirements* info, uint32_t* count,
+                                                               VkSparseImageMemoryRequirements2* out) {
+    auto query = Fn<PFN_vkGetDeviceImageSparseMemoryRequirementsKHR>("vkGetDeviceImageSparseMemoryRequirementsKHR");
+    if (!query) return;
+    EmulatedImageQuery q(device, info);
+    query(device, q.get(info), count, out);
+}
+
 void VKAPI_CALL E_vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks*) {
     {
         std::lock_guard lock(g_mu);
@@ -1034,6 +1108,10 @@ void AddTextureEmulationThunks(std::map<std::string, ThunkFn>& m) {
     m["vkGetPhysicalDeviceImageFormatProperties2"] = &Wrap<&E_vkGetPhysicalDeviceImageFormatProperties2>;
     m["vkGetPhysicalDeviceImageFormatProperties2KHR"] = &Wrap<&E_vkGetPhysicalDeviceImageFormatProperties2>;
     m["vkCreateImage"] = &Wrap<&E_vkCreateImage>;
+    m["vkGetDeviceImageMemoryRequirements"] = &Wrap<&E_vkGetDeviceImageMemoryRequirements>;
+    m["vkGetDeviceImageMemoryRequirementsKHR"] = &Wrap<&E_vkGetDeviceImageMemoryRequirementsKHR>;
+    m["vkGetDeviceImageSparseMemoryRequirements"] = &Wrap<&E_vkGetDeviceImageSparseMemoryRequirements>;
+    m["vkGetDeviceImageSparseMemoryRequirementsKHR"] = &Wrap<&E_vkGetDeviceImageSparseMemoryRequirementsKHR>;
     m["vkDestroyImage"] = &Wrap<&E_vkDestroyImage>;
     m["vkCreateImageView"] = &Wrap<&E_vkCreateImageView>;
     m["vkDestroyImageView"] = &Wrap<&E_vkDestroyImageView>;

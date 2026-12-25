@@ -2142,6 +2142,10 @@ XrResult XRAPI_CALL xrEnumerateInstanceExtensionProperties_impl(
 #endif
 #if defined(__ANDROID__)
         "XR_KHR_vulkan_enable2",
+        // OculusXRHMD sets bHasDepth from the eye layer's DepthFormat; OVRPlugin
+        // only creates the depth swapchain (and its GetLayerTexture2 depth handle)
+        // when the runtime advertises depth composition.
+        "XR_KHR_composition_layer_depth",
         // OVRPlugin stops its eye layer after the first frame when fixed
         // foveation cannot be applied. Accept the profile calls; the host
         // bridge renders full density regardless.
@@ -2588,7 +2592,7 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
         return XR_ERROR_VALIDATION_FAILURE;
     }
 
-    const int64_t kFormats[] = {
+    const int64_t kColorFormats[] = {
 #if defined(__ANDROID__)
         g_vulkanSession ? 43 : 0x8058,
         g_vulkanSession ? 37 : 0x8C43,
@@ -2597,12 +2601,30 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
         0x8C43, // GL_SRGB8_ALPHA8
 #endif
     };
+    const uint32_t colorCount = static_cast<uint32_t>(sizeof(kColorFormats) / sizeof(kColorFormats[0]));
+#if defined(__ANDROID__)
+    // Depth formats for XR_KHR_composition_layer_depth: D24_UNORM_S8_UINT,
+    // D32_SFLOAT_S8_UINT, D32_SFLOAT, D16_UNORM.
+    const int64_t kDepthFormats[] = {129, 130, 125, 124};
+    const uint32_t depthCount = g_vulkanSession
+        ? static_cast<uint32_t>(sizeof(kDepthFormats) / sizeof(kDepthFormats[0]))
+        : 0;
+#else
+    const uint32_t depthCount = 0;
+#endif
 
-    *formatCountOutput = static_cast<uint32_t>(sizeof(kFormats) / sizeof(kFormats[0]));
+    *formatCountOutput = colorCount + depthCount;
     if (formatCapacityInput > 0 && formats != nullptr) {
         const uint32_t count = formatCapacityInput < *formatCountOutput ? formatCapacityInput : *formatCountOutput;
         for (uint32_t i = 0; i < count; ++i) {
-            formats[i] = kFormats[i];
+            if (i < colorCount) {
+                formats[i] = kColorFormats[i];
+            }
+#if defined(__ANDROID__)
+            else {
+                formats[i] = kDepthFormats[i - colorCount];
+            }
+#endif
         }
     }
     return XR_SUCCESS;
@@ -2780,7 +2802,14 @@ XrResult XRAPI_CALL xrReleaseSwapchainImage_impl(
     sc.waited = false;
     sc.releasedImage = sc.currentImage;
     sc.hasReleasedImage = true;
-    g_lastReleasedSwapchain = &sc;
+#if defined(__ANDROID__)
+    const bool depthSwapchain = g_vulkanSession && sc.vulkan.depth;
+#else
+    const bool depthSwapchain = false;
+#endif
+    if (!depthSwapchain) {
+        g_lastReleasedSwapchain = &sc;
+    }
     return XR_SUCCESS;
 }
 

@@ -676,6 +676,172 @@ public class ShimBuilder {
         return patched;
     }
 
+    /**
+     * Android paths use '/' and ':', but on the Windows host java.io.File.separator is the
+     * platform separator. App code building guest paths from File.separator would hand mixed paths
+     * to java.io/native code, so replace those getstatic sites with the Android constants. Each
+     * replacement is 3 bytes with the same stack effect (ldc_w for Strings, bipush+nop for chars),
+     * so StackMapTables and branch offsets stay valid.
+     */
+    static byte[] patchFileSeparator(byte[] b) {
+        java.nio.ByteBuffer in = java.nio.ByteBuffer.wrap(b);
+        in.position(8);
+        int cpCount = in.getShort() & 0xffff;
+        String[] utf = new String[cpCount];
+        int[] tag = new int[cpCount], a = new int[cpCount], c = new int[cpCount];
+        for (int i = 1; i < cpCount; i++) {
+            int t = in.get() & 0xff;
+            tag[i] = t;
+            switch (t) {
+                case 1 -> {
+                    int len = in.getShort() & 0xffff;
+                    byte[] sb = new byte[len];
+                    in.get(sb);
+                    utf[i] = new String(sb, java.nio.charset.StandardCharsets.UTF_8);
+                }
+                case 3, 4 -> in.position(in.position() + 4);
+                case 5, 6 -> { in.position(in.position() + 8); i++; }
+                case 7, 8, 16, 19, 20 -> a[i] = in.getShort() & 0xffff;
+                case 9, 10, 11, 12, 17, 18 -> { a[i] = in.getShort() & 0xffff; c[i] = in.getShort() & 0xffff; }
+                case 15 -> in.position(in.position() + 3);
+                default -> throw new IllegalStateException("cp tag " + t);
+            }
+        }
+        int cpEnd = in.position();
+        int fileClass = 0;
+        for (int i = 1; i < cpCount; i++)
+            if (tag[i] == 7 && "java/io/File".equals(utf[a[i]])) { fileClass = i; break; }
+        if (fileClass == 0) return b;
+        Map<Integer, Integer> kinds = new HashMap<>();
+        for (int i = 1; i < cpCount; i++) {
+            if (tag[i] != 9 || a[i] != fileClass) continue;
+            int nat = c[i];
+            if (nat == 0 || tag[nat] != 12) continue;
+            String name = utf[a[nat]], desc = utf[c[nat]];
+            if (!"Ljava/lang/String;".equals(desc) && !"C".equals(desc)) continue;
+            switch (name) {
+                case "separator" -> kinds.put(i, 0);
+                case "separatorChar" -> kinds.put(i, 1);
+                case "pathSeparator" -> kinds.put(i, 2);
+                case "pathSeparatorChar" -> kinds.put(i, 3);
+                default -> { }
+            }
+        }
+        if (kinds.isEmpty()) return b;
+        try {
+            ByteArrayOutputStream extra = new ByteArrayOutputStream();
+            DataOutputStream eo = new DataOutputStream(extra);
+            int next = cpCount;
+            int slashStr = 0, colonStr = 0;
+            if (kinds.containsValue(0)) {
+                eo.writeByte(1);
+                eo.writeUTF("/");
+                int u = next++;
+                eo.writeByte(8);
+                eo.writeShort(u);
+                slashStr = next++;
+            }
+            if (kinds.containsValue(2)) {
+                eo.writeByte(1);
+                eo.writeUTF(":");
+                int u = next++;
+                eo.writeByte(8);
+                eo.writeShort(u);
+                colonStr = next++;
+            }
+            byte[] out = b.clone();
+            in.position(cpEnd + 6);
+            int ifaces = in.getShort() & 0xffff;
+            in.position(in.position() + ifaces * 2);
+            int fields = in.getShort() & 0xffff;
+            for (int i = 0; i < fields; i++) {
+                in.position(in.position() + 6);
+                skipAttributes(in);
+            }
+            int methods = in.getShort() & 0xffff;
+            int patched = 0;
+            for (int i = 0; i < methods; i++) {
+                in.position(in.position() + 6);
+                int na = in.getShort() & 0xffff;
+                for (int k = 0; k < na; k++) {
+                    int nameIdx = in.getShort() & 0xffff;
+                    int len = in.getInt();
+                    int start = in.position();
+                    if ("Code".equals(utf[nameIdx])) {
+                        int codeLen = in.getInt(start + 4);
+                        patched += patchSeparatorCode(out, start + 8, codeLen, kinds, slashStr, colonStr);
+                    }
+                    in.position(start + len);
+                }
+            }
+            if (patched == 0) return b;
+            rewrites += patched;
+            ByteArrayOutputStream res = new ByteArrayOutputStream(out.length + extra.size());
+            res.write(out, 0, 8);
+            res.write((next >> 8) & 0xff);
+            res.write(next & 0xff);
+            res.write(out, 10, cpEnd - 10);
+            res.write(extra.toByteArray());
+            res.write(out, cpEnd, out.length - cpEnd);
+            return res.toByteArray();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    static int patchSeparatorCode(byte[] code, int start, int len, Map<Integer, Integer> kinds,
+                                  int slashStr, int colonStr) {
+        int pc = 0, patched = 0;
+        while (pc < len) {
+            int op = code[start + pc] & 0xff;
+            int l = OPLEN[op];
+            if (op == 0xaa || op == 0xab) {
+                int p = (pc + 4) & ~3;
+                java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(code);
+                if (op == 0xaa) {
+                    int lo = bb.getInt(start + p + 4);
+                    int hi = bb.getInt(start + p + 8);
+                    l = (p - pc) + 12 + (hi - lo + 1) * 4;
+                } else {
+                    int npairs = bb.getInt(start + p + 4);
+                    l = (p - pc) + 8 + npairs * 8;
+                }
+            } else if (op == 0xc4) {
+                l = (code[start + pc + 1] & 0xff) == 0x84 ? 6 : 4;
+            } else if (op == 0xb2) {
+                int idx = ((code[start + pc + 1] & 0xff) << 8) | (code[start + pc + 2] & 0xff);
+                Integer kind = kinds.get(idx);
+                if (kind != null) {
+                    switch (kind) {
+                        case 0 -> {
+                            code[start + pc] = 0x13;
+                            code[start + pc + 1] = (byte) (slashStr >> 8);
+                            code[start + pc + 2] = (byte) slashStr;
+                        }
+                        case 2 -> {
+                            code[start + pc] = 0x13;
+                            code[start + pc + 1] = (byte) (colonStr >> 8);
+                            code[start + pc + 2] = (byte) colonStr;
+                        }
+                        case 1 -> {
+                            code[start + pc] = 0x10;
+                            code[start + pc + 1] = '/';
+                            code[start + pc + 2] = 0x00;
+                        }
+                        default -> {
+                            code[start + pc] = 0x10;
+                            code[start + pc + 1] = ':';
+                            code[start + pc + 2] = 0x00;
+                        }
+                    }
+                    patched++;
+                }
+            }
+            pc += l;
+        }
+        return patched;
+    }
+
     /** True if the class constructs java.io/java.nio paths from strings (cheap constant-pool check). */
     static boolean needsPathRewrite(byte[] b) {
         String s = new String(b, java.nio.charset.StandardCharsets.ISO_8859_1);
@@ -706,7 +872,7 @@ public class ShimBuilder {
                         && ((owner.equals("java/nio/file/Paths") && name.equals("get"))
                             || (owner.equals("java/nio/file/Path") && name.equals("of")))
                         && desc.equals("(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;")) {
-                    cob.swap().invokestatic(RUNTIME, "hostPath", S_TO_S).swap();
+                    cob.swap().invokestatic(RUNTIME, "hostPathForIo", S_TO_S).swap();
                     rewrites++;
                 }
                 if (ii.opcode() == Opcode.INVOKESPECIAL && name.equals("<init>")) {
@@ -725,10 +891,10 @@ public class ShimBuilder {
                         default -> { }
                     }
                     if (top) {
-                        cob.invokestatic(RUNTIME, "hostPath", S_TO_S);
+                        cob.invokestatic(RUNTIME, "hostPathForIo", S_TO_S);
                         rewrites++;
                     } else if (second) {
-                        cob.swap().invokestatic(RUNTIME, "hostPath", S_TO_S).swap();
+                        cob.swap().invokestatic(RUNTIME, "hostPathForIo", S_TO_S).swap();
                         rewrites++;
                     }
                 }
@@ -771,7 +937,7 @@ public class ShimBuilder {
                 return new org.objectweb.asm.MethodVisitor(ASM9, super.visitMethod(acc, n, d, sig, ex)) {
                     void hostPath(boolean second) {
                         if (second) super.visitInsn(org.objectweb.asm.Opcodes.SWAP);
-                        super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, rt, "hostPath", s2s, false);
+                        super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, rt, "hostPathForIo", s2s, false);
                         if (second) super.visitInsn(org.objectweb.asm.Opcodes.SWAP);
                         rewrites++;
                     }
@@ -1012,6 +1178,7 @@ public class ShimBuilder {
                             System.err.println("warning: no stack maps for " + e.getName() + " (" + ex.getMessage() + ")");
                         }
                     }
+                    b = patchFileSeparator(b);
                     n++;
                 }
                 jo.putNextEntry(new JarEntry(e.getName()));

@@ -20,6 +20,22 @@ bool ok(VkResult result, const char* operation) {
     __android_log_print(ANDROID_LOG_ERROR, "Refract.Vulkan", "%s failed: %d", operation, result);
     return false;
 }
+bool is_depth_format(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_D16_UNORM:
+    case VK_FORMAT_D16_UNORM_S8_UINT:
+    case VK_FORMAT_D24_UNORM_S8_UINT:
+    case VK_FORMAT_D32_SFLOAT:
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+        return true;
+    default:
+        return false;
+    }
+}
+bool has_stencil(VkFormat format) {
+    return format == VK_FORMAT_D16_UNORM_S8_UINT || format == VK_FORMAT_D24_UNORM_S8_UINT ||
+           format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+}
 }
 VkPhysicalDevice VulkanBackend::choose_device(VkInstance instance) {
     if (!instance) return VK_NULL_HANDLE;
@@ -287,31 +303,63 @@ bool VulkanBackend::finish() {
 }
 void VulkanBackend::barrier(VkImage image, uint32_t layers, VkImageLayout before, VkImageLayout after,
                             VkAccessFlags src, VkAccessFlags dst, uint32_t srcFamily, uint32_t dstFamily,
-                            uint32_t mipLevels) {
+                            uint32_t mipLevels, VkImageAspectFlags aspect) {
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.oldLayout = before; b.newLayout = after; b.srcAccessMask = src; b.dstAccessMask = dst;
     b.srcQueueFamilyIndex = srcFamily; b.dstQueueFamilyIndex = dstFamily;
-    b.image = image; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, layers};
+    b.image = image; b.subresourceRange = {aspect, 0, mipLevels, 0, layers};
     vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 XrResult VulkanBackend::create(VulkanSwapchain& sc, const XrSwapchainCreateInfo& info) {
-    __android_log_print(ANDROID_LOG_INFO, "Refract.Swapchain", "create %ux%u layers=%u mips=%u samples=%u faces=%u flags=%llu usage=%llu", info.width, info.height, info.arraySize, info.mipCount, info.sampleCount, info.faceCount, (unsigned long long)info.createFlags, (unsigned long long)info.usageFlags);
-    if (info.format != VK_FORMAT_R8G8B8A8_UNORM && info.format != VK_FORMAT_R8G8B8A8_SRGB) return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
-    constexpr XrFlags64 supportedUsage = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT |
-        XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+    __android_log_print(ANDROID_LOG_INFO, "Refract.Swapchain",
+        "create %ux%u layers=%u mips=%u samples=%u faces=%u flags=%llu usage=%llu format=0x%llx",
+        info.width, info.height, info.arraySize, info.mipCount, info.sampleCount, info.faceCount,
+        (unsigned long long)info.createFlags, (unsigned long long)info.usageFlags, (unsigned long long)info.format);
+    sc.format = static_cast<VkFormat>(info.format);
+    const bool depth = is_depth_format(sc.format);
+    if (!depth && sc.format != VK_FORMAT_R8G8B8A8_UNORM && sc.format != VK_FORMAT_R8G8B8A8_SRGB)
+        return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+    const XrFlags64 supportedUsage = depth
+        ? (XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT |
+           XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT)
+        : (XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT |
+           XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT);
     if (info.sampleCount != 1 || info.faceCount != 1 || (info.createFlags & ~XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) ||
-        info.width > 16384 || info.height > 16384 || info.arraySize > 4 || (info.usageFlags & ~supportedUsage)) return XR_ERROR_FEATURE_UNSUPPORTED;
-    sc.format = static_cast<VkFormat>(info.format); sc.layers = info.arraySize;
-    VkFormatProperties props{}; vkGetPhysicalDeviceFormatProperties(physical_, sc.format, &props);
-    const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
-        VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    if ((props.optimalTilingFeatures & required) != required) return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
-    // Engines also clear color swapchains with vkCmdClearColorImage. Permit
-    // transfer clears even when the application requested color attachment only.
-    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (info.usageFlags & XR_SWAPCHAIN_USAGE_SAMPLED_BIT) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (info.usageFlags & XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT) usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.width > 16384 || info.height > 16384 || info.arraySize > 4 || (info.usageFlags & ~supportedUsage))
+        return XR_ERROR_FEATURE_UNSUPPORTED;
+    sc.layers = info.arraySize;
+    sc.depth = depth;
+    VkFormatProperties props{};
+    vkGetPhysicalDeviceFormatProperties(physical_, sc.format, &props);
+    if (depth) {
+        if ((props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0)
+            return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+        if ((info.usageFlags & XR_SWAPCHAIN_USAGE_SAMPLED_BIT) &&
+            (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0)
+            return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+    } else {
+        const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((props.optimalTilingFeatures & required) != required) return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+    }
+    VkImageUsageFlags usage = 0;
+    if (depth) {
+        usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        if (info.usageFlags & XR_SWAPCHAIN_USAGE_SAMPLED_BIT) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        if ((info.usageFlags & XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT) &&
+            (props.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT))
+            usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if ((info.usageFlags & XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT) &&
+            (props.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
+            usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    } else {
+        // Engines also clear color swapchains with vkCmdClearColorImage. Permit
+        // transfer clears even when the application requested color attachment only.
+        usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (info.usageFlags & XR_SWAPCHAIN_USAGE_SAMPLED_BIT) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (info.usageFlags & XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT) usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
     const uint32_t imageCount = (info.createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) ? 1 : 3;
     for (uint32_t i = 0; i < imageCount; ++i) {
         if (!allocate_image(sc.images[i], sc.memory[i], sc.format, info.width, info.height, sc.layers,
@@ -319,9 +367,17 @@ XrResult VulkanBackend::create(VulkanSwapchain& sc, const XrSwapchainCreateInfo&
     }
     // Initialize before handing images to the app; xrWaitSwapchainImage never touches its queue.
     if (!begin()) { destroy(sc); return XR_ERROR_RUNTIME_FAILURE; }
-    for (auto image : sc.images) if (image) barrier(image, sc.layers, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
-                                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, info.mipCount);
+    const VkImageLayout initialLayout = depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                             : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const VkAccessFlags initialAccess = depth
+        ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+        : (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    const VkImageAspectFlags aspect = depth
+        ? (VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil(sc.format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0))
+        : VK_IMAGE_ASPECT_COLOR_BIT;
+    for (auto image : sc.images) if (image) barrier(image, sc.layers, VK_IMAGE_LAYOUT_UNDEFINED, initialLayout, 0,
+                                        initialAccess, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                                        info.mipCount, aspect);
     if (!finish()) { destroy(sc); return XR_ERROR_RUNTIME_FAILURE; }
     return XR_SUCCESS;
 }

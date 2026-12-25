@@ -15,8 +15,10 @@ final class SystemServices {
             case Context.POWER_SERVICE -> new android.os.PowerManager();
             case Context.DISPLAY_SERVICE -> new android.hardware.display.DisplayManager();
             case Context.INPUT_METHOD_SERVICE -> new android.view.inputmethod.InputMethodManager();
+            case Context.INPUT_SERVICE -> new android.hardware.input.InputManager();
             case Context.SENSOR_SERVICE -> new android.hardware.SensorManager() {};
             case Context.VIBRATOR_SERVICE -> new android.os.Vibrator() {};
+            case Context.VIBRATOR_MANAGER_SERVICE -> new android.os.VibratorManager();
             case Context.CONNECTIVITY_SERVICE -> new android.net.ConnectivityManager();
             case Context.TELEPHONY_SERVICE -> new android.telephony.TelephonyManager();
             case Context.UI_MODE_SERVICE -> new android.app.UiModeManager();
@@ -43,8 +45,10 @@ final class SystemServices {
             case "android.os.PowerManager" -> Context.POWER_SERVICE;
             case "android.hardware.display.DisplayManager" -> Context.DISPLAY_SERVICE;
             case "android.view.inputmethod.InputMethodManager" -> Context.INPUT_METHOD_SERVICE;
+            case "android.hardware.input.InputManager" -> Context.INPUT_SERVICE;
             case "android.hardware.SensorManager" -> Context.SENSOR_SERVICE;
             case "android.os.Vibrator" -> Context.VIBRATOR_SERVICE;
+            case "android.os.VibratorManager" -> Context.VIBRATOR_MANAGER_SERVICE;
             case "android.net.ConnectivityManager" -> Context.CONNECTIVITY_SERVICE;
             case "android.telephony.TelephonyManager" -> Context.TELEPHONY_SERVICE;
             case "android.app.UiModeManager" -> Context.UI_MODE_SERVICE;

@@ -38,6 +38,7 @@ struct VulkanSwapchain {
     // Imported AHardwareBuffers written by GLES: owned by the foreign queue family and
     // in GENERAL layout outside our copies (the acquire makes gfxstream sync GL -> Vulkan).
     bool external = false;
+    bool depth = false;
 };
 class VulkanBackend {
 public:
@@ -146,7 +147,7 @@ private:
     void barrier(VkImage image, uint32_t layers, VkImageLayout before, VkImageLayout after,
                  VkAccessFlags src, VkAccessFlags dst,
                  uint32_t srcFamily = VK_QUEUE_FAMILY_IGNORED, uint32_t dstFamily = VK_QUEUE_FAMILY_IGNORED,
-                 uint32_t mipLevels = 1);
+                 uint32_t mipLevels = 1, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
     VkInstance ownedInstance_ = VK_NULL_HANDLE;  // initialize_private() created instance and device_.
     uint32_t queueFamily_ = 0;
     bool gpuExportEnabled_ = false;

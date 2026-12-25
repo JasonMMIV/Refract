@@ -70,3 +70,6 @@ launcher/src-tauri/gen/
 /tools/probes/mic_probe/mic_probe
 /prebuilts/digitalis/*.before-*
 !/prebuilts/**/*.so
+
+# Local machine maintenance notes
+/MAINTENANCE.md

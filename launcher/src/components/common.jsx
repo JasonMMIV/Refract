@@ -30,9 +30,10 @@ function safeImage(value) {
 
 export function Cover({ game, className = '' }) {
   const src = safeImage(game.image);
+  const icon = src.startsWith('data:');
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [src]);
-  return <div className={`cover ${className}`}>
+  return <div className={`cover ${className}${icon ? ' has-icon' : ''}`}>
     {src && !failed ? <img src={src} alt="" loading="lazy" draggable="false" onError={() => setFailed(true)} />
       : <div className="cover-art"><LogoMark className="ring" /></div>}
   </div>;

@@ -164,6 +164,12 @@ select.field-input option { background: var(--panel); }
 /* Covers */
 .cover { position: relative; container-type: inline-size; aspect-ratio: 16 / 9; border-radius: var(--radius); overflow: hidden; background: var(--surface); }
 .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+/* APK and installed-app icons are square: show the whole icon on black. */
+.cover.has-icon { background: #000; }
+.cover.has-icon img { object-fit: scale-down; }
+/* The details sheet has room for a larger icon; in the hero keep the icon clear of the text gradient. */
+.sheet .cover.has-icon img { object-fit: contain; padding: 12%; box-sizing: border-box; }
+.hero .cover.has-icon img { object-position: 88% center; }
 /* Games without artwork: black with the logo in white. */
 .cover-art { position: absolute; inset: 0; background: #000; }
 .cover-art .ring { position: absolute; right: -20%; top: -30%; width: 75%; color: #fff; }

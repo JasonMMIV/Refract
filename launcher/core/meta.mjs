@@ -118,13 +118,36 @@ export class QuestStore {
   }
   async artwork(id) {
     id = appId(id);
-    const result = await post('https://www.meta.com/ocapi/graphql', {
-      doc_id: '6549406941839522', variables: JSON.stringify({ itemId: id, hmdType: 'MONTEREY' })
-    }, this.request);
-    const item = result.data?.item;
-    if (String(item?.id) !== id) throw new Error('Meta did not return the requested artwork.');
-    // Listing metadata only: never infer ownership from this public response.
-    return item.cover_landscape_image?.uri || item.hero?.uri || item.cover_square_image?.uri || item.icon_image?.uri || '';
+    const variables = { itemId: id, hmdType: 'MONTEREY' };
+    const imageOf = result => {
+      const item = result.data?.item;
+      if (String(item?.id) !== id) throw new Error('Meta did not return the requested artwork.');
+      // Listing metadata only: never infer ownership from this response.
+      return item.cover_landscape_image?.uri || item.hero?.uri || item.cover_square_image?.uri || item.icon_image?.uri || '';
+    };
+    if (!this.publicStorefrontDown) {
+      let result;
+      try {
+        // The public storefront needs no credentials where it is available.
+        result = await post('https://www.meta.com/ocapi/graphql', { doc_id: '6549406941839522', variables: JSON.stringify(variables) }, this.request);
+      } catch (error) {
+        // Some regions answer the storefront with an error page; skip it for the rest of this lookup
+        // session (one library sweep), even when the error was transient.
+        this.publicStorefrontDown = Boolean(this.token);
+        if (!this.token) throw error;
+      }
+      if (result) {
+        // A missing listing or artwork is not a blocked storefront: only request errors set publicStorefrontDown.
+        try {
+          const image = imageOf(result);
+          if (image || !this.token) return image;
+        } catch (error) {
+          if (!this.token) throw error;
+        }
+      }
+    }
+    // A signed-in session can ask graph.oculus.com instead (blocked region, missing listing or artwork).
+    return imageOf(await this.query('6549406941839522', variables));
   }
   async library() {
     const result = await this.query('4850747515044496');

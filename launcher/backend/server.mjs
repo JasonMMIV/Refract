@@ -23,7 +23,7 @@ import { Emulator, redact, diskSizes } from '../core/emulator.mjs';
 import { checkSetup, fixSetup, headsetStatus, refreshPath } from '../core/setup.mjs';
 import { WaydroidRuntime, WaydroidEmulator, findAdb } from '../core/waydroid.mjs';
 import { checkSetupLinux, fixSetupLinux, headsetStatusLinux } from '../core/setup_linux.mjs';
-import { loadLibraryArtwork } from '../core/artwork.mjs';
+import { loadLibraryArtwork, currentArtwork } from '../core/artwork.mjs';
 import { remoteZipNames, vrSdk } from '../core/apk_sdk.mjs';
 import { checkUpdate, cleanUpdate, installUpdate } from '../core/update.mjs';
 
@@ -45,14 +45,20 @@ const send = message => write(`${JSON.stringify(message)}\n`);
 let headsetCheck = null;
 let state, runtime, emulator, token = '', account = '', accountImage = '', busy = false, fixing = '', fixProgress = '', starting = null, auth = null, emulatorTask = null;
 const controllers = new Map();
-let artworkTask;
+let artworkTask, artworkToken, initialArtwork, artworkRun = 0;
 function refreshArtwork() {
-  if (artworkTask) return artworkTask;
-  artworkTask = loadLibraryArtwork(state.data.games, new QuestStore(), async (id, artwork) => {
+  // A lookup started before the saved Meta session arrived could not use it; look again with the session.
+  if (artworkTask && artworkToken === token) return artworkTask;
+  const session = token;
+  const run = ++artworkRun;
+  artworkToken = session;
+  const task = loadLibraryArtwork(state.data.games, new QuestStore(session), async (id, artwork) => {
     const game = state.data.games.find(g => g.id === id);
-    if (game) { Object.assign(game, artwork); await persist(); }
-  }).finally(() => { artworkTask = null; });
-  return artworkTask;
+    // Only the current lookup writes; artwork found with the Meta session is never replaced by one made without it.
+    if (game && run === artworkRun && (session || !game.artworkSignedIn)) { Object.assign(game, artwork); await persist(); }
+  }, Date.now(), () => run === artworkRun).finally(() => { if (artworkTask === task) { artworkTask = null; artworkToken = null; } });
+  artworkTask = task;
+  return task;
 }
 const message = error => redact(error?.message || error);
 function publicState() {
@@ -60,7 +66,7 @@ function publicState() {
     version, updateProgress,
     // Credentials and signed CDN URLs never reach the UI or library file.
     // Games are installed per runtime: on the Android emulator (installed) or in Refract Native (nativeInstalled).
-    games: state.data.games.map(({ nativeInstalled, ...g }) => ({ ...g, installed: runtime.native ? Boolean(nativeInstalled) : Boolean(g.installed), files: g.files?.map(f => ({ name: f.name, path: f.path, kind: f.kind, size: f.size })) })) };
+    games: state.data.games.map(({ nativeInstalled, artworkSignedIn, ...g }) => ({ ...g, installed: runtime.native ? Boolean(nativeInstalled) : Boolean(g.installed), files: g.files?.map(f => ({ name: f.name, path: f.path, kind: f.kind, size: f.size })) })) };
 }
 let changeTimer = null;
 function changed() {
@@ -147,13 +153,16 @@ async function downloadGame(id, binaryId, dlcId) {
         const apk = files.find(f => f.kind === 'apk');
         const metadata = await runtime.inspect(apk.path);
         if (metadata.package !== plan.package) throw new Error('Downloaded APK package does not match the selected build.');
+        // Keep the APK's own icon until (or unless) Meta's artwork is available; an expired CDN image counts as missing.
         Object.assign(game, { package: metadata.package, activity: metadata.activity, apk: apk.path, vrSdk: metadata.vrSdk, vrSdkBuild: plan.binaryId,
-          version: plan.version, binaryId: plan.binaryId, files, downloaded: true });
+          version: plan.version, binaryId: plan.binaryId, files, downloaded: true, ...(metadata.image && !currentArtwork(game) ? { image: metadata.image } : {}) });
       } else {
         game.files = [...(game.files || []).filter(f => !files.some(n => n.name === f.name)), ...files];
       }
       state.put(game);
       job.completed = completed; job.total = completed; job.status = 'complete'; job.stage = dlcId ? 'Add-on downloaded' : 'Ready to install';
+      // Look up artwork again: a download's APK icon gives way to Meta's cover when a lookup is due.
+      if (!dlcId) refreshArtwork().catch(() => {});
     } catch (error) {
       job.status = controller.signal.aborted ? 'cancelled' : 'failed'; job.error = message(error);
       if (job.status === 'failed') console.warn(`Download of ${job.name} failed at ${job.stage}: ${job.error}`);
@@ -218,7 +227,9 @@ const methods = {
     const game = await runtime.inspect(absolute(file));
     await linkOwnedPackage(game.package);
     const existing = state.data.games.find(g => g.package === game.package);
-    state.put({ ...game, id: existing?.id || game.id, source: existing?.source || game.source, downloaded: true });
+    // Keep cover art the Meta entry still has; the APK's own icon is only a fallback.
+    const cover = existing ? currentArtwork(existing) : '';
+    state.put({ ...game, ...(cover ? { image: cover } : {}), id: existing?.id || game.id, source: existing?.source || game.source, downloaded: true });
     await persist(); return game.package;
   }),
   importAssets: (id, paths) => exclusive(async () => {
@@ -508,7 +519,14 @@ const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infini
 lines.on('line', async line => {
   let request; try { request = JSON.parse(line); } catch { return; }
   try { await loaded; } catch (error) { if (request.id !== undefined) send({ id: request.id, ok: false, error: message(error) }); return; }
-  if (request.type === 'secret') { token = typeof request.value === 'string' ? request.value : ''; changed(); if (token && scan) syncMeta().catch(() => {}); return; }
+  if (request.type === 'secret') {
+    token = typeof request.value === 'string' ? request.value : '';
+    clearTimeout(initialArtwork);
+    changed();
+    // If the library sync fails, still look up artwork with the session.
+    if (scan) (token ? syncMeta().catch(() => refreshArtwork()) : refreshArtwork()).catch(() => {});
+    return;
+  }
   handle(request);
 });
 // The shell closes stdin when the launcher window closes. A running game keeps going.
@@ -521,5 +539,10 @@ lines.on('close', () => {
   Promise.all([state?.writes, runtime?.shutdown()]).finally(() => setTimeout(() => process.exit(0), 1500).unref());
 });
 loaded.then(() => {
-  if (scan) { syncInstalled().catch(() => {}); refreshArtwork().catch(() => {}); }
+  if (scan) {
+    syncInstalled().catch(() => {});
+    // The shell sends the saved Meta session over stdin right after starting the backend; give that line
+    // a moment to arrive so the first artwork lookup already uses the session.
+    initialArtwork = setTimeout(() => refreshArtwork().catch(() => {}), 500).unref();
+  }
 }, error => { process.stderr.write(`Refract backend could not start: ${message(error)}\n`); process.exit(1); });

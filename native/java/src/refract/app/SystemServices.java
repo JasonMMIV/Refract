@@ -31,6 +31,7 @@ final class SystemServices {
             case Context.CAMERA_SERVICE -> new android.hardware.camera2.CameraManager();
             case Context.WIFI_SERVICE -> new android.net.wifi.WifiManager();
             case Context.BIOMETRIC_SERVICE -> new android.hardware.biometrics.BiometricManager();
+            case Context.DOWNLOAD_SERVICE -> new android.app.DownloadManager();
             default -> null;
         };
     }
@@ -58,6 +59,7 @@ final class SystemServices {
             case "android.app.KeyguardManager" -> Context.KEYGUARD_SERVICE;
             case "android.location.LocationManager" -> Context.LOCATION_SERVICE;
             case "android.app.NotificationManager" -> Context.NOTIFICATION_SERVICE;
+            case "android.app.DownloadManager" -> Context.DOWNLOAD_SERVICE;
             case "android.hardware.camera2.CameraManager" -> Context.CAMERA_SERVICE;
             case "android.net.wifi.WifiManager" -> Context.WIFI_SERVICE;
             case "android.hardware.biometrics.BiometricManager" -> Context.BIOMETRIC_SERVICE;

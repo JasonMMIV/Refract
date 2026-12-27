@@ -6,6 +6,7 @@ import android.app.RefractActivityThread;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.os.Looper;
+import refract.app.AndroidKeyStore;
 import refract.app.ContextImpl;
 
 /** Process entry point (called by refract_native on the app's main thread). */
@@ -17,6 +18,7 @@ public final class Launcher {
 
     public static void main(String[] args) throws Throwable {
         Thread.currentThread().setName("main");
+        AndroidKeyStore.install();
         Looper.prepareMainLooper();
         Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
             Runtime.log(6, "AndroidRuntime", "FATAL EXCEPTION: " + t.getName());

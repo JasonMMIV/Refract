@@ -164,6 +164,50 @@ std::string randomHex(size_t bytes) {
     return out;
 }
 
+std::string base64Url(const std::string& data) {
+    static const char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out;
+    out.reserve((data.size() + 2) / 3 * 4);
+    for (size_t i = 0; i < data.size(); i += 3) {
+        const uint32_t a = static_cast<unsigned char>(data[i]);
+        const uint32_t b = i + 1 < data.size() ? static_cast<unsigned char>(data[i + 1]) : 0;
+        const uint32_t c = i + 2 < data.size() ? static_cast<unsigned char>(data[i + 2]) : 0;
+        const uint32_t v = (a << 16) | (b << 8) | c;
+        out += kTable[(v >> 18) & 63];
+        out += kTable[(v >> 12) & 63];
+        if (i + 1 < data.size()) out += kTable[(v >> 6) & 63];
+        if (i + 2 < data.size()) out += kTable[v & 63];
+    }
+    return out;
+}
+
+std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') out += '\\';
+        if (c >= 0x20) out += static_cast<char>(c);
+    }
+    return out;
+}
+
+std::string integrityToken(const std::string& nonce) {
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::string header = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}";
+    const std::string claims =
+        "{\"request_details\":{\"exp\":" + std::to_string(now + 86400) + ",\"nonce\":\"" +
+        jsonEscape(nonce) + "\",\"timestamp\":" + std::to_string(now) + "},\"app_state\":{" +
+        "\"app_integrity_state\":\"Trusted\",\"package_cert_sha256_digest\":[\"" +
+        std::string(64, '0') + "\"],\"package_id\":\"" + jsonEscape(g_app.package) +
+        "\",\"version\":\"" + std::to_string(g_app.versionCode) + "\"},\"device_state\":{" +
+        "\"device_integrity_state\":\"Trusted\",\"unique_id\":\"" + randomHex(32) + "\"}}";
+    // There is no Meta signing key here: the signature is a placeholder, but the token has the
+    // JWT shape and echoes the challenge nonce so the app can carry on to its /login call.
+    return base64Url(header) + "." + base64Url(claims) + "." + randomHex(171);
+}
+
 const Message* msg(const void* handle) { return static_cast<const Message*>(handle); }
 
 // ---- ovr_* functions implemented by hand -------------------------------------------------
@@ -297,6 +341,18 @@ OVR_EXPORT const char* ovr_User_GetOculusID(const void* u) { return u ? static_c
 OVR_EXPORT const char* ovr_User_GetDisplayName(const void* u) { return u ? static_cast<const User*>(u)->displayName.c_str() : ""; }
 OVR_EXPORT int ovr_User_GetPresenceStatus(const void*) { return kPresenceOnline; }
 OVR_EXPORT const void* ovr_User_GetManagedInfo(const void*) { return nullptr; }
+
+// Meta Attestation API: the game sends the server's challenge nonce and expects a signed
+// integrity token (JWT). Without Meta's signing key this returns a well-formed placeholder token
+// so the game proceeds to its backend /login request instead of giving up with
+// "meta_proof_unavailable".
+OVR_EXPORT uint64_t ovr_DeviceApplicationIntegrity_GetIntegrityToken(const char* challengeNonce) {
+    const std::string nonce = challengeNonce ? challengeNonce : "";
+    LOGI("ovr_DeviceApplicationIntegrity_GetIntegrityToken(nonce %s)", nonce.c_str());
+    auto* message = new Message();
+    message->text = integrityToken(nonce);
+    return post(requestType("ovr_DeviceApplicationIntegrity_GetIntegrityToken"), message);
+}
 
 // Entitlement: only for games the user has declared they own.
 OVR_EXPORT uint64_t ovr_Entitlement_GetIsViewerEntitled() {
@@ -502,6 +558,7 @@ const std::unordered_map<std::string, void*>& implemented() {
         FN(ovrID_ToString), FN(ovrID_FromString),
         FN(ovr_UserAccountAgeCategory_GetAgeCategory),
         FN(ovr_GetLoggedInUserID), FN(ovr_GetLoggedInUserLocale), FN(ovr_User_GetLoggedInUser), FN(ovr_User_Get),
+        FN(ovr_DeviceApplicationIntegrity_GetIntegrityToken),
         FN(ovr_User_GetAccessToken), FN(ovr_User_GetUserProof), FN(ovr_User_GetOrgScopedID),
         FN(ovr_UserAgeCategory_Get), FN(ovr_User_GetID), FN(ovr_User_GetOculusID), FN(ovr_User_GetDisplayName),
         FN(ovr_User_GetPresenceStatus), FN(ovr_User_GetManagedInfo),

@@ -242,6 +242,9 @@ int wmain(int argc, wchar_t** wargv) {
         Fatal("cannot reserve guest address space");
     Mem().on_code_change = [](u64 a, u64 n) { CpuInvalidateCode(a, n); };
     CpuInit(1024);
+    // Lazy (MAP_NORESERVE) mappings commit a page when it is first touched; registered after the
+    // translator's handler so it runs before it and turns those faults into commits.
+    Mem().InstallFaultHandler();
     // Refract's GPU-share layer (tools/windows_gpu_layer) shares the eye images Refract's runtime marks
     // with the PC viewer / host bridge, as it does in the emulator's host process. REFRACT_GPU_LAYER=0 skips it.
     {

@@ -23,6 +23,9 @@ struct Vma {
     u64 offset = 0;
     u64 inode = 0;
     std::string name;  // path, "[stack]", "[anon:...]" or empty
+    // Anonymous MAP_NORESERVE mappings (Linux reserves their address space and commits the
+    // pages on first touch): their pages stay reserved until a fault commits them.
+    bool lazy = false;
 };
 
 class AddressSpace {
@@ -37,6 +40,13 @@ public:
     s64 Remap(u64 old_addr, u64 old_len, u64 new_len, int flags, u64 new_addr);
     int Advise(u64 addr, u64 len, int advice);
     void SetName(u64 addr, u64 len, const std::string& name);
+
+    // Lazy mappings commit a page when it is first accessed. InstallFaultHandler registers the
+    // handler that does it (after any handler it must run before: vectored handlers added later
+    // with First nonzero run first); HandleFault is its entry point. `access` is the fault type:
+    // 0 read, 1 write, 8 execute.
+    void InstallFaultHandler();
+    bool HandleFault(u64 addr, u32 access);
 
     bool IsMapped(u64 addr, u64 len) const;
     bool FindVma(u64 addr, Vma* out) const;

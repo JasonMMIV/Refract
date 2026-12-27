@@ -12,17 +12,32 @@ import java.io.SyncFailedException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.security.GeneralSecurityException;
 import java.security.InvalidAlgorithmParameterException;
+import java.security.InvalidKeyException;
 import java.security.InvalidParameterException;
 import java.security.Key;
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.KeyPairGeneratorSpi;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.KeyStoreSpi;
+import java.security.NoSuchAlgorithmException;
+import java.security.NoSuchProviderException;
+import java.security.PrivateKey;
 import java.security.Provider;
+import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Security;
+import java.security.SignatureException;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
 import java.security.spec.AlgorithmParameterSpec;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
@@ -44,12 +59,21 @@ import refract.Runtime;
  * of them). There is no TEE here: keys are random AES keys kept in the app's data directory and
  * handed to the JVM's SunJCE as RAW keys, so Cipher.getInstance("AES/GCM/NoPadding") works with
  * them unchanged.
+ *
+ * <p>RSA key pairs (used by apps such as AmazeXR's DeviceKey for a login device key) are
+ * generated with the JVM's RSA provider and stored as PKCS#8/X.509 bytes; the private key is
+ * handed to SunJCE for RSA/ECB/PKCS1Padding decryption and the public key is returned through a
+ * minimal Certificate wrapper.
  */
 public final class AndroidKeyStore {
     public static final String NAME = "AndroidKeyStore";
 
     private static final String STORE_FILE = "refract-keystore.properties";
+    private static final String RSA_PRIV_SUFFIX = ".rsa.priv";
+    private static final String RSA_PUB_SUFFIX = ".rsa.pub";
     private static final Map<String, byte[]> keys = new HashMap<>();
+    // RSA key pairs (e.g. AmazeXR's az_device_rsa login key): PKCS#8 private key, X.509 public key.
+    private static final Map<String, RsaKeyEntry> rsaKeys = new HashMap<>();
     private static boolean loaded;
     // The store file exists but could not be read (I/O error or corrupt contents). Leave it
     // untouched instead of overwriting it with only the keys generated in this session.
@@ -86,11 +110,28 @@ public final class AndroidKeyStore {
             Runtime.log(5, NAME, "cannot read " + file + ": " + e);
             return;
         }
-        for (String alias : props.stringPropertyNames()) {
+        for (String name : props.stringPropertyNames()) {
+            if (name.endsWith(RSA_PRIV_SUFFIX) || name.endsWith(RSA_PUB_SUFFIX))
+                continue;
             try {
-                keys.put(alias, Base64.getDecoder().decode(props.getProperty(alias)));
+                keys.put(name, Base64.getDecoder().decode(props.getProperty(name)));
             } catch (IllegalArgumentException e) {
-                Runtime.log(5, NAME, "ignoring malformed key " + alias + " in " + file);
+                Runtime.log(5, NAME, "ignoring malformed key " + name + " in " + file);
+            }
+        }
+        for (String name : props.stringPropertyNames()) {
+            if (!name.endsWith(RSA_PRIV_SUFFIX)) continue;
+            String alias = name.substring(0, name.length() - RSA_PRIV_SUFFIX.length());
+            String pub = props.getProperty(alias + RSA_PUB_SUFFIX);
+            if (pub == null) {
+                Runtime.log(5, NAME, "ignoring RSA key " + alias + " without a public key in " + file);
+                continue;
+            }
+            try {
+                rsaKeys.put(alias, new RsaKeyEntry(Base64.getDecoder().decode(props.getProperty(name)),
+                        Base64.getDecoder().decode(pub)));
+            } catch (IllegalArgumentException e) {
+                Runtime.log(5, NAME, "ignoring malformed RSA key " + alias + " in " + file);
             }
         }
     }
@@ -105,6 +146,10 @@ public final class AndroidKeyStore {
         Properties props = new Properties();
         for (Map.Entry<String, byte[]> e : keys.entrySet())
             props.setProperty(e.getKey(), Base64.getEncoder().encodeToString(e.getValue()));
+        for (Map.Entry<String, RsaKeyEntry> e : rsaKeys.entrySet()) {
+            props.setProperty(e.getKey() + RSA_PRIV_SUFFIX, Base64.getEncoder().encodeToString(e.getValue().privateKey));
+            props.setProperty(e.getKey() + RSA_PUB_SUFFIX, Base64.getEncoder().encodeToString(e.getValue().publicKey));
+        }
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try {
             props.store(bytes, "Refract software AndroidKeyStore");
@@ -154,13 +199,22 @@ public final class AndroidKeyStore {
 
     static synchronized boolean contains(String alias) {
         loadLocked();
-        return keys.containsKey(alias);
+        return keys.containsKey(alias) || rsaKeys.containsKey(alias);
     }
 
-    static synchronized SecretKey getKey(String alias) {
+    static synchronized Key getKey(String alias) {
         loadLocked();
         byte[] encoded = keys.get(alias);
-        return encoded == null ? null : new SoftwareKey(alias, encoded);
+        if (encoded != null)
+            return new SoftwareKey(alias, encoded);
+        RsaKeyEntry rsa = rsaKeys.get(alias);
+        return rsa == null ? null : rsa.getPrivateKey();
+    }
+
+    static synchronized Certificate getCertificate(String alias) {
+        loadLocked();
+        RsaKeyEntry rsa = rsaKeys.get(alias);
+        return rsa == null ? null : rsa.getCertificate(alias);
     }
 
     static synchronized void putKey(String alias, byte[] encoded) {
@@ -169,15 +223,86 @@ public final class AndroidKeyStore {
         saveLocked();
     }
 
+    static synchronized void putRsaKey(String alias, byte[] privateKey, byte[] publicKey) {
+        loadLocked();
+        rsaKeys.put(alias, new RsaKeyEntry(privateKey, publicKey));
+        saveLocked();
+    }
+
     static synchronized void deleteKey(String alias) {
         loadLocked();
-        if (keys.remove(alias) != null)
+        boolean removed = keys.remove(alias) != null;
+        removed |= rsaKeys.remove(alias) != null;
+        if (removed)
             saveLocked();
     }
 
     static synchronized String[] aliases() {
         loadLocked();
-        return keys.keySet().toArray(new String[0]);
+        ArrayList<String> all = new ArrayList<>(keys.keySet());
+        for (String alias : rsaKeys.keySet())
+            if (!keys.containsKey(alias)) all.add(alias);
+        return all.toArray(new String[0]);
+    }
+
+    /** A persisted RSA key pair. */
+    private static final class RsaKeyEntry {
+        final byte[] privateKey;  // PKCS#8
+        final byte[] publicKey;   // X.509 SubjectPublicKeyInfo
+
+        RsaKeyEntry(byte[] privateKey, byte[] publicKey) {
+            this.privateKey = privateKey.clone();
+            this.publicKey = publicKey.clone();
+        }
+
+        PrivateKey getPrivateKey() {
+            try {
+                return KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(privateKey));
+            } catch (GeneralSecurityException e) {
+                Runtime.log(5, NAME, "cannot load RSA private key: " + e);
+                return null;
+            }
+        }
+
+        Certificate getCertificate(String alias) {
+            try {
+                PublicKey key = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(publicKey));
+                return new SoftwareCertificate(alias, key, publicKey);
+            } catch (GeneralSecurityException e) {
+                Runtime.log(5, NAME, "cannot load RSA public key " + alias + ": " + e);
+                return null;
+            }
+        }
+    }
+
+    /** Certificate wrapper for a generated RSA key: callers only need getPublicKey(). */
+    private static final class SoftwareCertificate extends Certificate {
+        private static final long serialVersionUID = 1L;
+
+        private final String alias;
+        private final PublicKey publicKey;
+        private final byte[] encodedPublicKey;
+
+        SoftwareCertificate(String alias, PublicKey publicKey, byte[] encodedPublicKey) {
+            super("X.509");
+            this.alias = alias;
+            this.publicKey = publicKey;
+            this.encodedPublicKey = encodedPublicKey.clone();
+        }
+
+        @Override public byte[] getEncoded() { return encodedPublicKey.clone(); }
+        @Override public PublicKey getPublicKey() { return publicKey; }
+        @Override public String toString() { return "SoftwareCertificate(" + alias + ")"; }
+
+        @Override public void verify(PublicKey key) throws CertificateException, NoSuchAlgorithmException,
+                InvalidKeyException, NoSuchProviderException, SignatureException {
+            throw new CertificateException("software AndroidKeyStore certificate has no signature");
+        }
+
+        @Override public void verify(PublicKey key, String sigProvider) throws CertificateException,
+                NoSuchAlgorithmException, InvalidKeyException, NoSuchProviderException, SignatureException {
+            throw new CertificateException("software AndroidKeyStore certificate has no signature");
+        }
     }
 
     /** An AndroidKeyStore AES key. SunJCE accepts it because it reports RAW format. */
@@ -211,6 +336,7 @@ public final class AndroidKeyStore {
             super(NAME, "1.0", "Refract software AndroidKeyStore");
             put("KeyStore." + NAME, StoreSpi.class.getName());
             put("KeyGenerator.AES", AesKeyGeneratorSpi.class.getName());
+            put("KeyPairGenerator.RSA", RsaKeyPairGeneratorSpi.class.getName());
         }
     }
 
@@ -221,8 +347,14 @@ public final class AndroidKeyStore {
             return AndroidKeyStore.getKey(alias);
         }
 
-        @Override public Certificate[] engineGetCertificateChain(String alias) { return null; }
-        @Override public Certificate engineGetCertificate(String alias) { return null; }
+        @Override public Certificate[] engineGetCertificateChain(String alias) {
+            Certificate cert = AndroidKeyStore.getCertificate(alias);
+            return cert == null ? null : new Certificate[] {cert};
+        }
+
+        @Override public Certificate engineGetCertificate(String alias) {
+            return AndroidKeyStore.getCertificate(alias);
+        }
 
         @Override public Date engineGetCreationDate(String alias) {
             return AndroidKeyStore.contains(alias) ? new Date() : null;
@@ -324,6 +456,57 @@ public final class AndroidKeyStore {
                 return new SecretKeySpec(material, "AES");
             AndroidKeyStore.putKey(alias, material);
             return new SoftwareKey(alias, material);
+        }
+    }
+
+    public static final class RsaKeyPairGeneratorSpi extends KeyPairGeneratorSpi {
+        private KeyGenParameterSpec spec;
+        private int keySize = 2048;
+        private SecureRandom random;
+
+        public RsaKeyPairGeneratorSpi() {}
+
+        @Override public void initialize(int keysize, SecureRandom random) {
+            if (keysize < 512 || keysize > 8192)
+                throw new InvalidParameterException("Unsupported RSA key size: " + keysize);
+            spec = null;
+            keySize = keysize;
+            this.random = random;
+        }
+
+        @Override public void initialize(AlgorithmParameterSpec params, SecureRandom random)
+                throws InvalidAlgorithmParameterException {
+            if (!(params instanceof KeyGenParameterSpec spec))
+                throw new InvalidAlgorithmParameterException("KeyGenParameterSpec required, got " + params);
+            String alias = spec.getKeystoreAlias();
+            if (alias == null || alias.isEmpty())
+                throw new InvalidAlgorithmParameterException("keystoreAlias must not be empty");
+            int size = spec.getKeySize();
+            if (size <= 0) size = 2048;
+            if (size < 512 || size > 8192)
+                throw new InvalidAlgorithmParameterException("Unsupported RSA key size: " + size);
+            this.spec = spec;
+            keySize = size;
+            this.random = random;
+        }
+
+        @Override public KeyPair generateKeyPair() {
+            try {
+                KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+                generator.initialize(keySize, random != null ? random : new SecureRandom());
+                KeyPair pair = generator.generateKeyPair();
+                String alias = spec == null ? null : spec.getKeystoreAlias();
+                if (alias != null && !alias.isEmpty()) {
+                    byte[] privateKey = pair.getPrivate().getEncoded();
+                    byte[] publicKey = pair.getPublic().getEncoded();
+                    if (privateKey == null || publicKey == null)
+                        throw new IllegalStateException("RSA provider returned unencoded keys");
+                    AndroidKeyStore.putRsaKey(alias, privateKey, publicKey);
+                }
+                return pair;
+            } catch (NoSuchAlgorithmException e) {
+                throw new IllegalStateException("RSA key generation unavailable", e);
+            }
         }
     }
 }
